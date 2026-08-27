@@ -181,9 +181,9 @@ def _validate_calibration(params: CalibrationParams) -> None:
         st.sidebar.error("⚠️ Scan rate must be greater than 0.")
 
 
-def render_hsv_sidebar() -> Tuple[HSVThreshold, int]:
-    """Render HSV threshold sliders (+ optional noise-reduction kernel) in
-    the sidebar and return the collected values.
+def render_hsv_sidebar() -> Tuple[HSVThreshold, int, int]:
+    """Render HSV threshold sliders (+ noise-reduction and branch-separation
+    controls) in the sidebar and return the collected values.
 
     OpenCV's HSV convention:
         H (Hue)        -> 0-179
@@ -216,12 +216,23 @@ def render_hsv_sidebar() -> Tuple[HSVThreshold, int]:
              "but may erode thin curve segments.",
     )
 
+    branch_gap_px = st.sidebar.slider(
+        "Branch separation gap (px)",
+        min_value=1, max_value=30, value=4, step=1,
+        help="A CV curve loop has two branches (forward/anodic and "
+             "reverse/cathodic) at most voltages. Pixels in the same column "
+             "farther apart than this gap are treated as separate branches "
+             "instead of being averaged together. Increase if the two "
+             "branches are being merged into one; decrease if a single "
+             "thick branch is being split into two.",
+    )
+
     hsv_params = HSVThreshold(
         h_min=h_min, h_max=h_max,
         s_min=s_min, s_max=s_max,
         v_min=v_min, v_max=v_max,
     )
-    return hsv_params, kernel_size
+    return hsv_params, kernel_size, branch_gap_px
 
 
 def render_mass_correction_sidebar() -> Tuple[float, bool]:
@@ -373,34 +384,52 @@ def display_mask_comparison(image: Image.Image, mask: np.ndarray) -> None:
     st.caption(f"Detected {n_white:,} curve pixels out of {mask.size:,} total pixels.")
 
 
-def extract_curve_pixels(mask: np.ndarray) -> pd.DataFrame:
-    """Extract (x, y) pixel coordinates of curve pixels from the mask and
-    collapse them into a single trace: one representative y-pixel per
-    x-pixel column (the mean row of all matched pixels in that column).
+def extract_curve_branches(mask: np.ndarray, min_gap_px: int = 4) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Extract (x, y) pixel coordinates from the mask, split per column into
+    up to two branches instead of averaging them into one point.
 
-    This is necessary because a hand-drawn/plotted line is several pixels
-    thick, so a raw mask usually has multiple matched pixels per column.
+    A CV curve is a loop: at most voltages there are TWO current values
+    (an upper/anodic-forward branch and a lower/cathodic-reverse branch).
+    Naively averaging both into a single point per column destroys the
+    loop shape and corrupts every downstream calculation. Instead, for
+    each x-pixel column we cluster its matched y-pixels by gaps, and keep
+    the topmost cluster's mean as the "upper" branch point and the
+    bottommost cluster's mean as the "lower" branch point.
+
+    Returns
+    -------
+    (upper_branch, lower_branch): two DataFrames of columns [x_px, y_px],
+    sorted by x_px. When a column has only one cluster (e.g. at the loop's
+    left/right turning points, where both branches converge), that same
+    point is used for both branches.
     """
-    # np.where on a 2D array returns (row_indices, col_indices).
-    # Row index = y-pixel (distance down from the top of the image).
-    # Col index = x-pixel (distance right from the left of the image).
-    y_px, x_px = np.where(mask > 0)
+    height, width = mask.shape
+    upper_rows, lower_rows = [], []
 
-    if len(x_px) == 0:
-        return pd.DataFrame(columns=["x_px", "y_px"])
+    for x in range(width):
+        col_ys = np.where(mask[:, x] > 0)[0]
+        if col_ys.size == 0:
+            continue
+        col_ys = np.sort(col_ys)
 
-    raw = pd.DataFrame({"x_px": x_px, "y_px": y_px})
+        # Split into contiguous clusters wherever the gap between
+        # consecutive matched pixels exceeds min_gap_px.
+        gap_positions = np.where(np.diff(col_ys) > min_gap_px)[0]
+        clusters = np.split(col_ys, gap_positions + 1)
+        cluster_means = [float(c.mean()) for c in clusters]
 
-    # Collapse the curve's thickness: for every x-pixel column, take the
-    # mean y-pixel of all matched points in that column. Sorting by x_px
-    # gives points in left-to-right (i.e. increasing-potential) order.
-    trace = (
-        raw.groupby("x_px", as_index=False)["y_px"]
-        .mean()
-        .sort_values("x_px")
-        .reset_index(drop=True)
-    )
-    return trace
+        if len(cluster_means) == 1:
+            upper_rows.append((x, cluster_means[0]))
+            lower_rows.append((x, cluster_means[0]))
+        else:
+            # Smallest row = topmost on image = highest current (upper/anodic).
+            # Largest row = bottommost on image = lowest current (lower/cathodic).
+            upper_rows.append((x, min(cluster_means)))
+            lower_rows.append((x, max(cluster_means)))
+
+    upper_df = pd.DataFrame(upper_rows, columns=["x_px", "y_px"]).sort_values("x_px").reset_index(drop=True)
+    lower_df = pd.DataFrame(lower_rows, columns=["x_px", "y_px"]).sort_values("x_px").reset_index(drop=True)
+    return upper_df, lower_df
 
 
 def pixels_to_values(trace: pd.DataFrame, img_width: int, img_height: int,
@@ -412,8 +441,7 @@ def pixels_to_values(trace: pd.DataFrame, img_width: int, img_height: int,
     -------------
     Assumption: the image is cropped so its left/right edges align with
     the Potential Window start/end, and its top/bottom edges align with
-    the Y-axis max/min. (A future step could let the user click the four
-    axis corners for a more forgiving, non-cropped mapping.)
+    the Y-axis max/min.
 
     X (potential) axis:
         pixel column 0            -> x_min (Potential Window start)
@@ -440,59 +468,76 @@ def pixels_to_values(trace: pd.DataFrame, img_width: int, img_height: int,
     return values
 
 
-def render_curve_extraction_section(image: Image.Image, calibration: CalibrationParams) -> Optional[pd.DataFrame]:
-    """Full Step 2 workflow: HSV controls -> mask -> pixel extraction ->
-    real-unit conversion -> preview. Returns the digitized DataFrame
-    (or None if nothing was detected yet)."""
+def render_curve_extraction_section(
+    image: Image.Image, calibration: CalibrationParams
+) -> Tuple[Optional[pd.DataFrame], Optional[pd.DataFrame]]:
+    """Full Step 2 workflow: HSV controls -> mask -> two-branch pixel
+    extraction -> real-unit conversion -> preview.
+
+    Returns (upper_branch_values, lower_branch_values), each None if
+    nothing was detected yet.
+    """
     st.markdown("---")
     st.subheader("🧵 Step 2: Curve Extraction")
 
-    hsv_params, kernel_size = render_hsv_sidebar()
+    hsv_params, kernel_size, branch_gap_px = render_hsv_sidebar()
     mask = build_mask(image, hsv_params, kernel_size)
     display_mask_comparison(image, mask)
 
-    trace = extract_curve_pixels(mask)
-    if trace.empty:
+    upper_px, lower_px = extract_curve_branches(mask, branch_gap_px)
+    if upper_px.empty or lower_px.empty:
         st.warning(
             "No curve pixels detected with the current HSV range. "
             "Widen the Hue/Saturation/Value sliders in the sidebar."
         )
-        return None
+        return None, None
 
     img_width, img_height = image.width, image.height
-    digitized = pixels_to_values(trace, img_width, img_height, calibration)
+    upper_vals = pixels_to_values(upper_px, img_width, img_height, calibration)
+    lower_vals = pixels_to_values(lower_px, img_width, img_height, calibration)
 
-    st.success(f"Extracted {len(digitized):,} curve points and converted them to V / A·g⁻¹.")
+    st.success(
+        f"Extracted {len(upper_vals):,} points on the upper/anodic branch and "
+        f"{len(lower_vals):,} points on the lower/cathodic (discharge) branch."
+    )
 
     col1, col2 = st.columns([2, 1])
     with col1:
-        st.caption("Digitized curve (Current vs. Voltage)")
-        chart_df = digitized.set_index("Voltage_V")[["Current_A_per_g"]]
-        st.line_chart(chart_df)
+        st.caption("Digitized curve — both branches (Current vs. Voltage)")
+        fig, ax = plt.subplots(figsize=(6, 4))
+        ax.plot(upper_vals["Voltage_V"], upper_vals["Current_A_per_g"],
+                color="#0ea5e9", linewidth=1.8, label="Upper / anodic branch")
+        ax.plot(lower_vals["Voltage_V"], lower_vals["Current_A_per_g"],
+                color="#ea580c", linewidth=1.8, label="Lower / cathodic (discharge) branch")
+        ax.axhline(0, color="#94a3b8", linewidth=0.8, linestyle="--")
+        ax.set_xlabel("Voltage (V)")
+        ax.set_ylabel("Current (A/g)")
+        ax.legend(loc="best", fontsize=8)
+        fig.tight_layout()
+        st.pyplot(fig, use_container_width=True)
     with col2:
-        st.caption("Extracted data preview")
+        st.caption("Lower/cathodic branch preview")
         st.dataframe(
-            digitized[["Voltage_V", "Current_A_per_g"]].round(5),
+            lower_vals[["Voltage_V", "Current_A_per_g"]].round(5),
             use_container_width=True,
             height=280,
         )
 
-    return digitized
+    return upper_vals, lower_vals
 
 
 # --------------------------------------------------------------------------
 # Specific capacity math engine
 # --------------------------------------------------------------------------
 
-def filter_discharge_branch(digitized: pd.DataFrame) -> pd.DataFrame:
-    """Isolate the discharge (cathodic/reduction) half of the CV curve.
-
-    A discharge point is one where the current is negative, OR where the
-    current is decreasing as voltage increases (i.e. trending down, even
-    if it hasn't crossed zero yet). Both conditions are combined with OR
-    per the requirement: "current is negative or decreasing".
+def filter_discharge_branch(cathodic_branch: pd.DataFrame) -> pd.DataFrame:
+    """Refine the already-isolated lower/cathodic branch (from Step 2's
+    two-branch extraction) down to points where current is negative, OR
+    decreasing as voltage increases — per the original spec: "current is
+    negative or decreasing". This is now a light cleanup pass on a real
+    physical branch, not a guess on a merged/corrupted curve.
     """
-    df = digitized.sort_values("Voltage_V").reset_index(drop=True)
+    df = cathodic_branch.sort_values("Voltage_V").reset_index(drop=True)
     current = df["Current_A_per_g"].to_numpy()
 
     # np.diff with `prepend` keeps the array the same length as `current`;
@@ -507,7 +552,7 @@ def filter_discharge_branch(digitized: pd.DataFrame) -> pd.DataFrame:
 
 
 def compute_specific_capacity(
-    digitized: pd.DataFrame,
+    cathodic_branch: pd.DataFrame,
     calibration: CalibrationParams,
     original_norm_mass_mg: float,
     apply_mass_correction: bool,
@@ -515,7 +560,7 @@ def compute_specific_capacity(
     """Run the full Step 3 pipeline and return (discharge_df, result).
 
     Steps:
-        1. Filter to the discharge branch only.
+        1. Filter the (already-isolated) cathodic branch to negative/decreasing points.
         2. Area = ∫ I dV over the discharge branch (A/g · V), via trapezoidal
            integration.
         3. Total Charge (C/g) = |Area| / scan rate (V/s).
@@ -526,7 +571,7 @@ def compute_specific_capacity(
         5. Mass correction: capacity_corrected = capacity_raw *
            (original_norm_mass / actual_active_mass).
     """
-    discharge_df = filter_discharge_branch(digitized)
+    discharge_df = filter_discharge_branch(cathodic_branch)
 
     if len(discharge_df) < 2:
         return discharge_df, None  # not enough points to integrate
@@ -566,16 +611,20 @@ def compute_specific_capacity(
     return discharge_df, result
 
 
-def plot_discharge_overlay(digitized: pd.DataFrame, discharge_df: pd.DataFrame) -> None:
-    """Plot the full digitized curve with the discharge branch highlighted,
-    so the user can visually sanity-check the filter."""
+def plot_discharge_overlay(upper_branch: pd.DataFrame, cathodic_branch: pd.DataFrame,
+                            discharge_df: pd.DataFrame) -> None:
+    """Plot the upper/anodic branch, the full lower/cathodic branch, and the
+    final filtered discharge region used for integration, so the user can
+    visually sanity-check every stage."""
     fig, ax = plt.subplots(figsize=(6, 4))
-    ax.plot(digitized["Voltage_V"], digitized["Current_A_per_g"],
-            color="#94a3b8", linewidth=1.5, label="Full digitized curve")
+    ax.plot(upper_branch["Voltage_V"], upper_branch["Current_A_per_g"],
+            color="#94a3b8", linewidth=1.3, label="Upper / anodic branch")
+    ax.plot(cathodic_branch["Voltage_V"], cathodic_branch["Current_A_per_g"],
+            color="#fdba74", linewidth=1.5, label="Full lower / cathodic branch")
     ax.fill_between(discharge_df["Voltage_V"], discharge_df["Current_A_per_g"], 0,
                      color="#f97316", alpha=0.25, label="Integrated area")
     ax.plot(discharge_df["Voltage_V"], discharge_df["Current_A_per_g"],
-            color="#ea580c", linewidth=2.0, label="Discharge branch")
+            color="#ea580c", linewidth=2.0, label="Discharge points used")
     ax.axhline(0, color="#94a3b8", linewidth=0.8, linestyle="--")
     ax.set_xlabel("Voltage (V)")
     ax.set_ylabel("Current (A/g)")
@@ -646,7 +695,9 @@ def render_capacity_summary_cards(result: SpecificCapacityResult) -> None:
     )
 
 
-def render_specific_capacity_section(digitized: pd.DataFrame, calibration: CalibrationParams) -> None:
+def render_specific_capacity_section(
+    upper_branch: pd.DataFrame, cathodic_branch: pd.DataFrame, calibration: CalibrationParams
+) -> None:
     """Full Step 3 workflow: discharge filtering -> integration -> capacity
     -> mass correction -> visualization -> summary cards."""
     st.markdown("---")
@@ -655,18 +706,17 @@ def render_specific_capacity_section(digitized: pd.DataFrame, calibration: Calib
     original_norm_mass_mg, apply_correction = render_mass_correction_sidebar()
 
     discharge_df, result = compute_specific_capacity(
-        digitized, calibration, original_norm_mass_mg, apply_correction
+        cathodic_branch, calibration, original_norm_mass_mg, apply_correction
     )
 
     if result is None:
         st.warning(
             "Not enough discharge-branch points were found to integrate. "
-            "Check the HSV mask in Step 2 and confirm the curve includes "
-            "a negative-current (discharge) region."
+            "Check the HSV mask and branch-separation gap in Step 2."
         )
         return
 
-    plot_discharge_overlay(digitized, discharge_df)
+    plot_discharge_overlay(upper_branch, cathodic_branch, discharge_df)
     render_capacity_summary_cards(result)
 
 
@@ -811,11 +861,13 @@ def main() -> None:
                 }
             )
 
-        digitized = render_curve_extraction_section(cv_image, calibration)
-        st.session_state.digitized_curve = digitized
+        upper_branch, cathodic_branch = render_curve_extraction_section(cv_image, calibration)
+        st.session_state.upper_branch = upper_branch
+        st.session_state.cathodic_branch = cathodic_branch
 
-        if digitized is not None and not digitized.empty:
-            render_specific_capacity_section(digitized, calibration)
+        if (upper_branch is not None and not upper_branch.empty
+                and cathodic_branch is not None and not cathodic_branch.empty):
+            render_specific_capacity_section(upper_branch, cathodic_branch, calibration)
 
 
 if __name__ == "__main__":
