@@ -25,6 +25,12 @@ try:
 except ImportError:
     OCR_AVAILABLE = False
 
+try:
+    from streamlit_cropper import st_cropper
+    CROPPER_AVAILABLE = True
+except ImportError:
+    CROPPER_AVAILABLE = False
+
 # numpy >= 2.0 renamed trapz -> trapezoid; older numpy / scipy still expose
 # trapz. This shim picks whichever is available so the app works across
 # environments, satisfying "scipy.integrate.trapz or numpy.trapz".
@@ -283,6 +289,45 @@ def display_image(image: Image.Image) -> None:
     st.subheader("🖼️ Uploaded Image Preview")
     st.image(image, use_container_width=True, caption="Original CV graph")
     st.caption(f"Image size: {image.width} × {image.height} px")
+
+
+def render_crop_section(image: Image.Image) -> Image.Image:
+    """Let the user optionally crop the image before any processing.
+
+    Uses the interactive streamlit-cropper widget when installed; falls
+    back to manual left/right/top/bottom percentage sliders otherwise.
+    Returns the (possibly cropped) image to use for every later step.
+    """
+    st.markdown("---")
+    st.subheader("✂️ Crop Image (optional)")
+    enable_crop = st.checkbox("Crop this image before processing", value=False)
+
+    if not enable_crop:
+        return image
+
+    if CROPPER_AVAILABLE:
+        st.caption("Drag the box handles to select the plot area.")
+        cropped = st_cropper(
+            image, realtime_update=True, box_color="#2563eb",
+            aspect_ratio=None, return_type="image",
+        )
+    else:
+        st.caption(
+            "Tip: `pip install streamlit-cropper` for a drag-to-crop box. "
+            "Using manual sliders for now."
+        )
+        w, h = image.size
+        left_pct, right_pct = st.slider("Left / Right edge (%)", 0, 100, (0, 100))
+        top_pct, bottom_pct = st.slider("Top / Bottom edge (%)", 0, 100, (0, 100))
+        left, right = int(w * left_pct / 100), int(w * right_pct / 100)
+        top, bottom = int(h * top_pct / 100), int(h * bottom_pct / 100)
+        if right <= left or bottom <= top:
+            st.error("Invalid crop region — right must exceed left, bottom must exceed top.")
+            return image
+        cropped = image.crop((left, top, right, bottom))
+
+    st.image(cropped, caption="Cropped result (used for all steps below)", use_container_width=True)
+    return cropped
 
 
 # --------------------------------------------------------------------------
@@ -742,16 +787,19 @@ def main() -> None:
 
     # Persist state across reruns so later steps (axis mapping, curve
     # extraction, etc.) can reuse the acquired image and calibration.
-    if "cv_image" not in st.session_state:
-        st.session_state.cv_image = None
+    if "raw_image" not in st.session_state:
+        st.session_state.raw_image = None
 
     image = acquire_image()
     if image is not None:
-        st.session_state.cv_image = image
+        st.session_state.raw_image = image
 
-    if st.session_state.cv_image is not None:
-        display_image(st.session_state.cv_image)
-        render_ocr_section(st.session_state.cv_image)
+    if st.session_state.raw_image is not None:
+        display_image(st.session_state.raw_image)
+        cv_image = render_crop_section(st.session_state.raw_image)
+        st.session_state.cv_image = cv_image
+
+        render_ocr_section(cv_image)
 
         with st.expander("Current Calibration Summary", expanded=False):
             st.write(
@@ -763,7 +811,7 @@ def main() -> None:
                 }
             )
 
-        digitized = render_curve_extraction_section(st.session_state.cv_image, calibration)
+        digitized = render_curve_extraction_section(cv_image, calibration)
         st.session_state.digitized_curve = digitized
 
         if digitized is not None and not digitized.empty:

@@ -5,3 +5,4 @@ pandas
 pillow
 matplotlib
 pytesseract
+streamlit-cropper
